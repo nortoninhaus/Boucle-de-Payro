@@ -460,11 +460,30 @@ app.get("/qrcodes/:ticketId.png", async (req, res) => {
       drawVerticalLine(canvas, cardX, cardY, cardY + cardH - 1, 0xA68B59FF, 2);
       drawVerticalLine(canvas, cardX + cardW - 2, cardY, cardY + cardH - 1, 0xA68B59FF, 2);
 
-      // Print Header: P A Y R Ó
-      const title = "P A Y R Ó";
-      const titleWidth = Jimp.measureText(font32, title);
+      // Fetch Event details to customize the ticket headers/footers dynamically
+      let eventTitle = "P A Y R Ó";
+      let eventLocation = "EVENTO DE LANZAMIENTO • CUENCA";
+      if (t.eventId) {
+        try {
+          const eventDoc = await db.collection("events").doc(t.eventId).get();
+          if (eventDoc.exists) {
+            const eventData = eventDoc.data();
+            if (eventData.title) {
+              eventTitle = eventData.title.toUpperCase();
+            }
+            if (eventData.location) {
+              eventLocation = `EVENTO DE LANZAMIENTO • ${eventData.location.toUpperCase()}`;
+            }
+          }
+        } catch (eventErr) {
+          console.error("Failed to load event details for ticket image:", eventErr.message);
+        }
+      }
+
+      // Print Header
+      const titleWidth = Jimp.measureText(font32, eventTitle);
       const xTitle = Math.max(0, (canvasWidth - titleWidth) / 2);
-      canvas.print(font32, xTitle, yOffset + 80, title);
+      canvas.print(font32, xTitle, yOffset + 80, eventTitle);
 
       // Print Guest Name
       let displayName = t.guestName || "Invitado";
@@ -496,10 +515,9 @@ app.get("/qrcodes/:ticketId.png", async (req, res) => {
       canvas.print(font16, xAccess, yOffset + 650, accessText);
 
       // Print Event Details
-      const footerLabel = "EVENTO DE LANZAMIENTO • CUENCA";
-      const footerLabelWidth = Jimp.measureText(font16, footerLabel);
+      const footerLabelWidth = Jimp.measureText(font16, eventLocation);
       const xFooterLabel = Math.max(0, (canvasWidth - footerLabelWidth) / 2);
-      canvas.print(font16, xFooterLabel, yOffset + 690, footerLabel);
+      canvas.print(font16, xFooterLabel, yOffset + 690, eventLocation);
     }
 
     const buffer = await canvas.getBufferAsync(Jimp.MIME_PNG);
@@ -566,7 +584,7 @@ app.get("/guests", verifyPasscode, async (req, res) => {
 // Route: Create guest manually (Requires authentication)
 app.post("/guests", verifyPasscode, async (req, res) => {
   try {
-    const { guestName, guestEmail, guestPhone, company, eventId } = req.body || {};
+    const { guestName, guestEmail, guestPhone, company, eventId, companionNamesRaw, numInvitados } = req.body || {};
     if (!guestName) {
       return res.status(400).json({ error: "Missing guest name" });
     }
@@ -574,16 +592,72 @@ app.post("/guests", verifyPasscode, async (req, res) => {
     const ticketId = await createUniqueTicketId();
     const qrUrl = `https://us-central1-inhaus-brain-full-prod.cloudfunctions.net/api/qrcodes/${ticketId}.png`;
 
+    // Parse companion names
+    let companionNames = [];
+    if (companionNamesRaw) {
+      if (Array.isArray(companionNamesRaw)) {
+        companionNames = companionNamesRaw;
+      } else {
+        const normalized = companionNamesRaw.replace(/\s+y\s+/gi, ", ");
+        companionNames = normalized
+          .split(/[,;\n\r]+/)
+          .map(name => name.trim())
+          .filter(name => name.length > 0);
+      }
+    }
+
+    let finalCount = companionNames.length;
+    const numGuestsVal = parseInt(numInvitados, 10) || 0;
+    if (numGuestsVal > 1 && finalCount === 0) {
+      finalCount = numGuestsVal - 1; // subtract main guest
+    }
+
+    const companionTickets = [];
     let contactId = null;
     const accessToken = process.env.GHL_ACCESS_TOKEN;
     const ticketIdKey = process.env.GHL_TICKET_ID_KEY || "boucl_ticket_id";
     const qrUrlKey = process.env.GHL_QR_URL_KEY || "boucl_qr_code_url";
+
+    // Build temporary list of companion tickets to get IDs for GHL update
+    for (let i = 0; i < finalCount; i++) {
+      const compTicketId = await createUniqueTicketId();
+      const compName = companionNames[i] || `${guestName} (Acompañante ${i + 1})`;
+      companionTickets.push({
+        id: compTicketId,
+        guestName: compName,
+        guestEmail: guestEmail || "",
+        guestPhone: guestPhone || "",
+        company: company || "",
+        eventId: eventId || "boucle_payro",
+        parentTicketId: ticketId,
+        isCompanion: true,
+        status: "issued",
+        issuedAt: new Date().toISOString(),
+        checkedInAt: null,
+      });
+    }
 
     if (accessToken) {
       try {
         const nameParts = guestName.trim().split(" ");
         const firstName = nameParts[0] || "Guest";
         const lastName = nameParts.slice(1).join(" ") || "";
+
+        let ticketIdValue = ticketId;
+        if (companionTickets.length > 0) {
+          const ticketIds = [ticketId];
+          companionTickets.forEach(comp => {
+            ticketIds.push(comp.id);
+          });
+          ticketIdValue = ticketIds.join(", ");
+        }
+
+        const tags = ["manual-invite"];
+        if ((eventId || "boucle_payro") === "the_gentleman_code") {
+          tags.push("gent-code-invite");
+        } else {
+          tags.push("boucle-invite");
+        }
 
         const ghlPayload = {
           firstName,
@@ -592,9 +666,9 @@ app.post("/guests", verifyPasscode, async (req, res) => {
           email: guestEmail || undefined,
           phone: guestPhone || undefined,
           companyName: company || undefined,
-          tags: ["boucle-invite", "manual-invite"],
+          tags: tags,
           customFields: [
-            { key: ticketIdKey, value: ticketId },
+            { key: ticketIdKey, value: ticketIdValue },
             { key: qrUrlKey, value: qrUrl },
           ],
         };
@@ -614,6 +688,9 @@ app.post("/guests", verifyPasscode, async (req, res) => {
       }
     }
 
+    const batch = db.batch();
+    
+    // Stage Main ticket
     const ticketData = {
       id: ticketId,
       guestName,
@@ -626,9 +703,19 @@ app.post("/guests", verifyPasscode, async (req, res) => {
       issuedAt: new Date().toISOString(),
       checkedInAt: null,
     };
+    batch.set(db.collection("tickets").doc(ticketId), ticketData);
 
-    await db.collection("tickets").doc(ticketId).set(ticketData);
-    return res.status(200).json({ success: true, ticket: ticketData });
+    // Stage Companion tickets
+    companionTickets.forEach(comp => {
+      // update with GHL contact ID if available
+      comp.ghlContactId = contactId;
+      batch.set(db.collection("tickets").doc(comp.id), comp);
+    });
+
+    await batch.commit();
+    console.log(`Successfully committed ${companionTickets.length + 1} tickets manually.`);
+
+    return res.status(200).json({ success: true, ticket: ticketData, companionTickets });
   } catch (error) {
     console.error("Error creating guest manually:", error);
     return res.status(500).json({ error: "Internal Server Error" });
