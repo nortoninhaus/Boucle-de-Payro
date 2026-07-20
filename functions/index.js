@@ -73,6 +73,68 @@ app.post("/ghl-webhook", async (req, res) => {
       return res.status(400).json({ error: "Missing GHL contact ID" });
     }
 
+    const eventId = req.query.eventId || body.eventId || "boucle_payro";
+
+    // Check if a ticket already exists for this contact and event
+    const existingTickets = await db.collection("tickets")
+      .where("ghlContactId", "==", contactId)
+      .where("eventId", "==", eventId)
+      .limit(1)
+      .get();
+
+    if (!existingTickets.empty) {
+      const existingTicket = existingTickets.docs[0].data();
+      console.log(`Ticket already exists for contact ${contactId} on event ${eventId}: ${existingTicket.id}`);
+      
+      // Update GHL to ensure the contact fields reflect this ticket
+      const ticketIdKey = process.env.GHL_TICKET_ID_KEY || "boucl_ticket_id";
+      const qrUrlKey = process.env.GHL_QR_URL_KEY || "boucl_qr_code_url";
+      
+      // Find companion tickets for this parent ticket
+      const compSnapshot = await db.collection("tickets")
+        .where("parentTicketId", "==", existingTicket.id)
+        .get();
+        
+      let ticketIdValue = existingTicket.id;
+      if (!compSnapshot.empty) {
+        const ticketIds = [existingTicket.id];
+        compSnapshot.forEach(doc => {
+          ticketIds.push(doc.id);
+        });
+        ticketIdValue = ticketIds.join(", ");
+      }
+      
+      const qrUrlValue = `https://us-central1-inhaus-brain-full-prod.cloudfunctions.net/api/qrcodes/${existingTicket.id}.png`;
+      
+      const accessToken = process.env.GHL_ACCESS_TOKEN;
+      if (accessToken) {
+        try {
+          const axios = require("/Users/nicolasnorton/Documents/Boucle de Payro/functions/node_modules/axios");
+          await axios.put(`https://services.leadconnectorhq.com/contacts/${contactId}`, {
+            customFields: [
+              { key: ticketIdKey, value: ticketIdValue },
+              { key: qrUrlKey, value: qrUrlValue },
+            ]
+          }, {
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              Version: "2023-02-21",
+              "Content-Type": "application/json",
+            }
+          });
+          console.log(`Updated existing GHL fields for contact ${contactId}`);
+        } catch (ghlError) {
+          console.error("Failed to update GHL custom fields for existing ticket:", ghlError.response?.data || ghlError.message);
+        }
+      }
+      
+      return res.status(200).json({
+        success: true,
+        message: "Existing ticket returned",
+        ticket: existingTicket
+      });
+    }
+
     // Generate unique Ticket ID
     const ticketId = await createUniqueTicketId();
     const qrUrl = `https://us-central1-inhaus-brain-full-prod.cloudfunctions.net/api/qrcodes/${ticketId}.png`;
@@ -94,6 +156,7 @@ app.post("/ghl-webhook", async (req, res) => {
       guestEmail,
       guestPhone,
       company,
+      eventId,
       ghlContactId: contactId,
       status: "issued",
       issuedAt: new Date().toISOString(),
@@ -114,11 +177,14 @@ app.post("/ghl-webhook", async (req, res) => {
     // Support literal GHL webhook keys
     if (body["Acompañante Payró"]) rawCompanions.push(body["Acompañante Payró"]);
     if (body["Acompañante"]) rawCompanions.push(body["Acompañante"]);
+    if (body["Acompañante karl"]) rawCompanions.push(body["Acompañante karl"]);
     
     // Snake_case keys as fallback
     if (body.acompaante) rawCompanions.push(body.acompaante);
     if (body.acompante) rawCompanions.push(body.acompante);
     if (body.acompanante) rawCompanions.push(body.acompanante);
+    if (body.acompaante_karl) rawCompanions.push(body.acompaante_karl);
+    if (body.acompanante_karl) rawCompanions.push(body.acompanante_karl);
     if (body.acompanante_payro) rawCompanions.push(body.acompanante_payro);
     if (body.acompanante_1_nombre) rawCompanions.push(body.acompanante_1_nombre);
     if (body.acompanante_2_nombre) rawCompanions.push(body.acompanante_2_nombre);
@@ -157,6 +223,10 @@ app.post("/ghl-webhook", async (req, res) => {
     const numInvitadosRaw = 
       body["Numero de invitados Payró"] || 
       body["¿Cuántos invitados aprox. serían?"] || 
+      body["Cantidad de Invitados"] || 
+      body["Cantidad karl"] || 
+      body.cantidad_de_invitados || 
+      body.cantidad_karl || 
       body.numero_de_invitados || 
       body.numero_invitados || 
       body.numero_de_invitados_payro || 
@@ -189,6 +259,7 @@ app.post("/ghl-webhook", async (req, res) => {
         guestEmail: "",
         guestPhone: "",
         company: company,
+        eventId,
         ghlContactId: contactId,
         status: "issued",
         issuedAt: new Date().toISOString(),
@@ -470,10 +541,19 @@ app.post("/login", (req, res) => {
 // Route: Guests list (Requires authentication)
 app.get("/guests", verifyPasscode, async (req, res) => {
   try {
+    const { eventId } = req.query;
     const snapshot = await db.collection("tickets").orderBy("guestName").get();
     const guests = [];
     snapshot.forEach((doc) => {
-      guests.push(doc.data());
+      const data = doc.data();
+      if (eventId) {
+        const ticketEventId = data.eventId || "boucle_payro";
+        if (ticketEventId === eventId) {
+          guests.push(data);
+        }
+      } else {
+        guests.push(data);
+      }
     });
 
     return res.status(200).json({ guests });
@@ -486,7 +566,7 @@ app.get("/guests", verifyPasscode, async (req, res) => {
 // Route: Create guest manually (Requires authentication)
 app.post("/guests", verifyPasscode, async (req, res) => {
   try {
-    const { guestName, guestEmail, guestPhone, company } = req.body || {};
+    const { guestName, guestEmail, guestPhone, company, eventId } = req.body || {};
     if (!guestName) {
       return res.status(400).json({ error: "Missing guest name" });
     }
@@ -540,6 +620,7 @@ app.post("/guests", verifyPasscode, async (req, res) => {
       guestEmail: guestEmail || "",
       guestPhone: guestPhone || "",
       company: company || "",
+      eventId: eventId || "boucle_payro",
       ghlContactId: contactId,
       status: "issued",
       issuedAt: new Date().toISOString(),
@@ -550,6 +631,55 @@ app.post("/guests", verifyPasscode, async (req, res) => {
     return res.status(200).json({ success: true, ticket: ticketData });
   } catch (error) {
     console.error("Error creating guest manually:", error);
+    return res.status(500).json({ error: "Internal Server Error" });
+  }
+});
+
+// Route: Get all events (Requires authentication)
+app.get("/events", verifyPasscode, async (req, res) => {
+  try {
+    const snapshot = await db.collection("events").orderBy("date", "desc").get();
+    const events = [];
+    snapshot.forEach((doc) => {
+      events.push(doc.data());
+    });
+    // Ensure default boucle_payro event is present
+    if (!events.some((e) => e.id === "boucle_payro")) {
+      events.unshift({
+        id: "boucle_payro",
+        title: "Bouclé de Payró",
+        type: "personal",
+        date: "2026-07-20",
+        status: "past",
+      });
+    }
+    return res.status(200).json({ success: true, events });
+  } catch (error) {
+    console.error("Error fetching events:", error);
+    return res.status(500).json({ error: "Internal Server Error" });
+  }
+});
+
+// Route: Create event (Requires authentication)
+app.post("/events", verifyPasscode, async (req, res) => {
+  try {
+    const { title, type, date, status } = req.body || {};
+    if (!title || !type) {
+      return res.status(400).json({ error: "Missing title or type" });
+    }
+    const eventId = title.toLowerCase().replace(/[^a-z0-9]+/g, "_") + "_" + Date.now();
+    const eventData = {
+      id: eventId,
+      title,
+      type,
+      date: date || new Date().toISOString().split("T")[0],
+      status: status || "ongoing",
+      createdAt: new Date().toISOString(),
+    };
+    await db.collection("events").doc(eventId).set(eventData);
+    return res.status(200).json({ success: true, event: eventData });
+  } catch (error) {
+    console.error("Error creating event:", error);
     return res.status(500).json({ error: "Internal Server Error" });
   }
 });
