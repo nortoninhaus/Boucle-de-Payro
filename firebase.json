@@ -16,8 +16,8 @@
     }
   ],
   "hosting": {
-    "site": "boucle-scanner-inhaus",
-    "public": "scanner_app/build/web",
+    "site": "nuhaus-scanner-inhaus",
+    "public": "/Users/nicolasnorton/Documents/Nuhaus Event System/scanner_app/build/web",
     "ignore": [
       "firebase.json",
       "**/.*",
